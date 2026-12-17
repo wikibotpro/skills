@@ -67,6 +67,10 @@ export WIKIBOT_API_KEY="..."
 - **Bot settings** — greeting/gratitude/no-answer templates, operator transfer
   wording, ignore/greeting/gratitude phrases, answer delay, language. Working
   hours and the glossary are visible but stay dashboard-only.
+- **Supervisor** — read violation summaries and configure guardrail rules,
+  strictness, auto-rewrite (`redo`) fallback, and operator transfer checks
+  (background audit on all plans; active `redo`/`escalate` protection on
+  Free / Growth / Business).
 - **Agents** — edit the default agent's instruction, turn the `spam`,
   `operator`, `editor`, `translator` and `summary` agents on or off, change
   their options.

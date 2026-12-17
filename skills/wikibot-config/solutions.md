@@ -31,6 +31,7 @@ Ask what kind of information or behavior the client actually has, then match:
 | Key facts the bot must never get wrong: contacts, requisites, which email to give | **Default agent prompt** | Anything not written down is a grey zone the model fills in by guessing. |
 | A narrow multi-step process (booking, refund intake, delivery calc) | **Scenario** | Keeps the main prompt short; see "Scenarios" below for which mode. |
 | Act after the client goes quiet (follow-up, "is your issue solved?") | **Job** | The only thing that runs without a client message. |
+| Catch hallucinations, missed tool calls (`send_summary`), prompt injections, or forbidden phrases before sending | **Supervisor** — `/supervisor` | Background audit on all plans; active `redo` / `escalate` protection on Free / Growth / Business. |
 
 When a request fits two rows (a catalog that also has long product
 descriptions), split it: structured fields go to a memory table, the prose to
@@ -252,6 +253,16 @@ instructions "Уточни, решён ли вопрос клиента". See SK
 rules — especially that it only picks up conversations that started after it
 was enabled.
 
+### Guardrails for hallucinations, missed tools, and forbidden phrases → Supervisor
+
+1. Inspect first: `GET /api/bot/supervisor` (`access: "full"` on Free/Growth/Business; `"audit_only"` on Start/PAYG — full violation reports and `log_only` custom rules still work on `audit_only`) and `GET /api/bot/supervisor/summary` to see what already triggers.
+2. Pick the right action per rule:
+   - `log_only`: async background audit (zero extra latency).
+   - `redo`: synchronous check before delivery with up to 2 adaptive rewrites.
+   - `escalate`: synchronous handoff to a human operator on violation.
+3. For mandatory tools before handoff (like `send_summary`), enable `missing_tool` (`action: "redo"`) and keep `checkOperatorRedirects: true`.
+4. For specific style/policy bans (stop-words like «извините»/«к сожалению», promising discounts, naming competitors), add a narrow **custom rule** via `PATCH /supervisor` (`upsertRules`) with a clear `condition` and `redoHint` — narrow custom rules trigger far more accurately than relying on the general `instruction_violation` rule alone.
+
 ## Scenarios: which mode
 
 | Situation | Mode |
@@ -285,8 +296,10 @@ main prompt.
 
 ## Fixing wrong answers — where to look
 
-Read the request in `GET /conversations/:chatId/history` (the `logs` audit)
-to see what the answer was based on, then:
+Start with `GET /api/bot/supervisor/summary` to spot recurring systematic issues
+(hallucinations, missed tools, instruction violations), then read individual
+requests in `GET /conversations/:chatId/history` (the `logs` audit) to see what
+the answer was based on:
 
 | Symptom | Fix |
 | --- | --- |

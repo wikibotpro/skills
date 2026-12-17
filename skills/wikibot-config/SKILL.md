@@ -1,6 +1,6 @@
 ---
 name: wikibot-config
-description: Read and edit a Wikibot bot's full configuration — bot-level settings, agents (prompts, on/off, options), scenarios, flow cloning, proactive jobs, datatables (schema and rows), custom REST function tools, private knowledge base articles, first line (fixed FAQ answers), conversation history, and billing/limits — via the Wikibot public API, plus best-practice recipes for common client needs (catalogs, lead capture, helpdesk history, operator summaries, off-hours transfer). Use when the user asks to change bot behavior, edit an agent's instruction, create or clone a flow, set up a proactive job, manage a datatable, wire up a REST function, write a KB article, debug a conversation, or decide how to implement a client requirement in their Wikibot bot.
+description: Read and edit a Wikibot bot's full configuration — bot-level settings, Supervisor guardrails (rules, strictness, violation summaries), agents (prompts, on/off, options), scenarios, flow cloning, proactive jobs, datatables (schema and rows), custom REST function tools, private knowledge base articles, first line (fixed FAQ answers), conversation history, and billing/limits — via the Wikibot public API, plus best-practice recipes for common client needs (catalogs, lead capture, helpdesk history, operator summaries, off-hours transfer). Use when the user asks to change bot behavior, configure Supervisor guardrails, edit an agent's instruction, create or clone a flow, set up a proactive job, manage a datatable, wire up a REST function, write a KB article, debug a conversation, or decide how to implement a client requirement in their Wikibot bot.
 ---
 
 # Wikibot bot configuration
@@ -71,7 +71,20 @@ stop *before the AI agent is ever called*:
    **first line** is checked here too, not earlier: inside the agent's
    knowledge search, right before the knowledge base (see "First line"
    below).
-4. **Postprocessing** — `editor` agent rewrites the answer, `translator`
+4. **Supervisor** (operator bots, enabled by default in background audit mode)
+   — runs a fast dedicated decision classifier (the check itself costs no
+   extra credits) on the AI agent's terminal tool call (`make_answer`,
+   `ask_user`, and optionally `redirect_to_operator`; first-line replies and
+   templated early replies are skipped). It sees the agent instruction, full
+   dialog history (including past tool calls/results), request context, CRM
+   card, Dialog History block, KB chunks, and up to 4 recent client images.
+   When any rule uses `redo` or `escalate` (available on Free / Growth /
+   Business, `access: "full"`), it runs synchronously before delivery (up to
+   2 adaptive rewrite attempts on `redo`, or immediate handoff on `escalate`);
+   when only `log_only` rules are active (including Start / PAYG,
+   `access: "audit_only"`), it logs violations asynchronously with zero latency
+   impact.
+5. **Postprocessing** — `editor` agent rewrites the answer, `translator`
    translates it to the client's language, `templates.success` /
    `noAnswer` / `operator` wrap it (each has a `working` / `nonWorking`
    variant depending on **operator** working hours — a different schedule
@@ -179,7 +192,7 @@ Requires two environment variables, provided by the user:
 
 - `WIKIBOT_API_KEY` — an integration API key from the bot's Settings → API
   Keys page. **The key's scopes must include `manage`** for everything under
-  `/config`, `/flows/:flowId/agents`, `/flows/:flowId/jobs`, `/datatables`,
+  `/config`, `/supervisor`, `/flows/:flowId/agents`, `/flows/:flowId/jobs`, `/datatables`,
   `/tools`, `/articles`, `/first-line`, `/conversations`, `/journal`,
   `/billing`, and
   `GET /api/bot/flows` — a key with only `ask`/`anonymization` (what every key
@@ -253,8 +266,8 @@ Always follow this order — never PATCH blind:
 **Scoping is mixed, and the path doesn't always show it.** Agents and jobs
 are flow-scoped (`/flows/:flowId/agents`, `/flows/:flowId/jobs`) — a bot's
 flows are genuinely separate agent sets. Tools, datatables, articles, the
-journal, and conversation history are **bot-scoped** (`/tools`, `/datatables`,
-`/articles`, `/journal`, `/conversations`), never nested under `/flows/:id/`,
+journal, Supervisor, and conversation history are **bot-scoped** (`/tools`, `/datatables`,
+`/articles`, `/journal`, `/supervisor`, `/conversations`), never nested under `/flows/:id/`,
 even though a tool or datatable is ultimately assigned to specific agents
 within specific flows — that assignment is a property of the row
 (`assignedAgentIds`, `PATCH .../agents/:agentId`), not a path segment. Don't
@@ -1081,6 +1094,56 @@ base / datatable upload will fit.
 - `datatables` is **per bot**; sizes are bytes, `maxRowsPerTable: null` means
   no plan-specific cap — the absolute ceiling of 50,000 rows still applies.
 
+### Supervisor (`/api/bot/supervisor`, `/api/bot/supervisor/summary`)
+
+Supervisor is a fast dedicated decision-classifier guardrail layer (operator
+bots only; the check itself costs no extra credits) that checks agent replies
+for hallucinations, fabricated actions, missed tool calls, prompt injections,
+instruction violations, and custom rules.
+
+- **Plan access (`access`)**:
+  - `"full"` on **Free**, **Growth**, and **Business** — all rule actions
+    (`redo`, `escalate`, `log_only`, `off`) and `redoFallback: "escalate"`.
+  - `"audit_only"` on **Start** and **PAYG** — background monitoring and full
+    violation reports run continuously; `PATCH /api/bot/supervisor` can update
+    `enabled`, `strictness`, `checkOperatorRedirects`, and rules with
+    `action: "log_only"` or `"off"`, returning `403` only if the patch tries
+    to set `redo`, `escalate`, or `redoFallback: "escalate"`.
+- **What Supervisor sees**: the agent's instruction and tools, full dialog
+  history (including past tool calls and results), request context, CRM card,
+  Dialog History block, retrieved KB chunks, the current message, and up to 4
+  recent client images. When debugging false positives in
+  `GET /api/bot/supervisor/summary`, check for contradictions in the agent's
+  instruction or adjust rule wording/strictness rather than assuming
+  Supervisor missed history or images.
+- **`GET /api/bot/supervisor`** — returns `{ access, enabled, isDefaultAudit, strictness, redoFallback, checkOperatorRedirects, rules }`.
+- **`PATCH /api/bot/supervisor`** — updates settings and rules (returns `403` on `audit_only` plans if the patch sets `redo`, `escalate`, or `redoFallback: "escalate"`). Body:
+  ```json
+  {
+    "dryRun": true,
+    "enabled": true,
+    "strictness": "balanced",
+    "redoFallback": "send",
+    "checkOperatorRedirects": true,
+    "upsertRules": [
+      { "id": "hallucination", "action": "redo" },
+      {
+        "id": "no_apologies",
+        "label": "Без извинений",
+        "condition": "Бот извиняется или пишет «к сожалению», «извините».",
+        "redoHint": "Убери извинения и перепиши ответ спокойно и по делу.",
+        "tone": "warning",
+        "action": "redo"
+      }
+    ],
+    "deleteRuleIds": ["old_custom_rule"]
+  }
+  ```
+  - Always send `dryRun: true` first and show the returned `summary` to the user before applying.
+  - Builtin rule IDs (`hallucination`, `fabricated_action`, `missing_tool`, `prompt_injection`, `instruction_violation`) can be updated or set to `action: "off"`, but cannot be deleted (`400` if passed in `deleteRuleIds`). Up to 15 rules total.
+  - `strictness`: `"relaxed"` | `"balanced"` | `"strict"`. `redoFallback`: `"send"` | `"escalate"`.
+- **`GET /api/bot/supervisor/summary`** — grouped violations report for the active flow. Query params: `hours` (1–720, default `168`), `ruleId`, `agentName`. Returns `{ access, hours, totalEvents, truncated, groups }` (`truncated: true` when more than 300 events occurred in the window; full sample chats on all plans). Each group has `ruleId`, `ruleLabel`, `agentName`, `expectedTool`, `count`, `redoFixedCount`, and up to 5 `sampleChats` (`{ chatId, probability, actionTaken, userMessage, draftAnswer, createdAt }`).
+
 ## Other endpoints (accept `ask` or `manage`)
 
 These predate the config API and aren't config-shaped, but are useful in the
@@ -1124,7 +1187,7 @@ if that's all the user's key has):
   [solutions.md](solutions.md) and say why before creating anything; don't
   default to stuffing data into the prompt or the KB.
 - Never call a write endpoint with `dryRun` omitted (where the endpoint
-  supports it — `/config`, `/flows/:flowId/agents`,
+  supports it — `/config`, `/supervisor`, `/flows/:flowId/agents`,
   `/flows/:flowId/agents/:name`, and `/flows/:flowId/clone`) unless the user
   has already seen and approved the diff from a prior `dryRun: true` call in
   this same conversation.
@@ -1136,8 +1199,9 @@ if that's all the user's key has):
 - Never invent an agent `name`, job `id`, or datatable `id` — always resolve
   it from a `GET` call in this session first.
 - The only delete endpoints in this API are for a datatable's rows
-  (`DELETE /datatables/:id/rows/:rowId`) and first line records
-  (`DELETE /first-line/:id`). If the user asks to remove an
+  (`DELETE /datatables/:id/rows/:rowId`), first line records
+  (`DELETE /first-line/:id`), and custom Supervisor rules
+  (`PATCH /supervisor` with `deleteRuleIds`). If the user asks to remove an
   agent's scenario, a job, a tool, or a whole datatable, tell them to do it
   from the Wikibot dashboard instead of trying to fake it via this API (e.g.
   don't "empty" a table by deleting its rows when they asked to delete the
